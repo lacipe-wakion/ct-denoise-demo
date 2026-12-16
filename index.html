@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>低剂量 CT 去噪与细节保留 · 交互演示</title>
+<style>
+  :root { --ink:#263238; --muted:#607d8b; --line:#d8e0e3; --bg:#f5f7f8; --card:#fff; --accent:#00796b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Microsoft YaHei","PingFang SC",sans-serif; background:var(--bg); color:var(--ink); }
+  header,main { max-width:1220px; margin:0 auto; padding-left:20px; padding-right:20px; }
+  header { padding-top:24px; }
+  h1 { font-size:24px; margin:0 0 8px; }
+  header p { margin:4px 0; color:var(--muted); font-size:14px; line-height:1.7; }
+  main { padding-bottom:32px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-top:16px; }
+  .card h3 { margin:0 0 12px; font-size:16px; }
+  .views { display:flex; flex-wrap:wrap; gap:16px; justify-content:center; }
+  .view { text-align:center; }
+  .view h4 { font-size:14px; margin:6px 0; font-weight:600; }
+  .view canvas { width:272px; height:272px; image-rendering:pixelated; border:1px solid var(--line); border-radius:6px; background:#808080; }
+  .zoom canvas { width:150px; height:150px; }
+  .controls { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px 26px; }
+  .ctl label { display:flex; justify-content:space-between; font-size:14px; margin-bottom:4px; }
+  .ctl label b { color:var(--accent); font-weight:600; }
+  input[type=range] { width:100%; }
+  select { width:100%; padding:6px; font-size:14px; }
+  .btns { margin-top:12px; display:flex; gap:10px; flex-wrap:wrap; }
+  button { padding:7px 16px; font-size:14px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
+  button:hover { background:#eef3f6; }
+  table.metrics { border-collapse:collapse; width:100%; font-size:13.5px; }
+  table.metrics th,table.metrics td { border:1px solid var(--line); padding:6px 8px; text-align:center; }
+  table.metrics th { background:#eef3f6; }
+  .note { font-size:13px; color:var(--muted); line-height:1.8; margin-top:10px; }
+  #curve,#tradeoff { width:100%; height:280px; }
+  .conclusion { font-size:15px; line-height:1.9; background:#eef6f4; border-left:4px solid var(--accent); padding:10px 14px; margin-top:16px; }
+  .paper { font-size:13.5px; line-height:1.9; color:var(--muted); }
+  .paper b { color:var(--ink); }
+  .disabled { opacity:.4; pointer-events:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>低剂量 CT 去噪与细节保留：一个交互演示</h1>
+  <p>灰色背景上的小圆斑模拟不同大小、不同对比度的"病灶"。加噪声模拟低剂量 CT，再选择平滑方法与强度去噪。</p>
+  <p>本演示借鉴 Filter2Noise（Sun 等，arXiv:2504.13519）的<b>保边双边滤波公式</b>与<b>整图误差 / 细节保留双指标评价思想</b>，为手工调参的教学简化版，未训练其注意力模型。</p>
+</header>
+<main>
+  <div class="card">
+    <div class="views">
+      <div class="view"><canvas id="cvClean" width="256" height="256"></canvas><h4>① 干净原图（真值）</h4></div>
+      <div class="view"><canvas id="cvNoisy" width="256" height="256"></canvas><h4>② 含噪图（模拟低剂量 CT）</h4></div>
+      <div class="view"><canvas id="cvDenoised" width="256" height="256"></canvas><h4>③ 去噪结果</h4></div>
+    </div>
+    <div class="views" style="margin-top:14px;">
+      <div class="view zoom"><canvas id="zoomClean" width="64" height="64"></canvas><h4>最小圆斑放大 · 原图</h4></div>
+      <div class="view zoom"><canvas id="zoomNoisy" width="64" height="64"></canvas><h4>最小圆斑放大 · 含噪</h4></div>
+      <div class="view zoom"><canvas id="zoomDenoised" width="64" height="64"></canvas><h4>最小圆斑放大 · 去噪</h4></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="controls">
+      <div class="ctl">
+        <label>噪声强度 σ <b id="noiseVal">25</b></label>
+        <input type="range" id="noise" min="0" max="60" step="1" value="25">
+      </div>
+      <div class="ctl">
+        <label>噪声类型（对应论文中不同重建噪声）</label>
+        <select id="noiseType">
+          <option value="white">独立高斯噪声（较理想）</option>
+          <option value="corr">空间相关噪声（更接近真实 LDCT）</option>
+        </select>
+      </div>
+      <div class="ctl">
+        <label>平滑方法</label>
+        <select id="method">
+          <option value="mean">均值滤波</option>
+          <option value="gauss">高斯滤波</option>
+          <option value="median">中值滤波</option>
+          <option value="bilateral">双边滤波（保边，对应论文式 2）</option>
+        </select>
+      </div>
+      <div class="ctl" id="kernelCtl">
+        <label>平滑强度（整数核大小）<b id="kernelVal">3 × 3</b></label>
+        <input type="range" id="kernel" min="0" max="5" step="1" value="1">
+      </div>
+      <div class="ctl disabled" id="sigmaCtl">
+        <label>平滑强度 σₛ（连续可调）<b id="sigmaVal">1.0</b></label>
+        <input type="range" id="sigmaS" min="0" max="5" step="0.1" value="1">
+      </div>
+      <div class="ctl" id="rangeCtl">
+        <label>双边滤波灰度范围 σᵣ <b id="rangeVal">30</b></label>
+        <input type="range" id="rangeSigma" min="5" max="120" step="1" value="30">
+      </div>
+    </div>
+    <div class="btns">
+      <button id="reseed">换一组随机噪声</button>
+      <button id="reset">恢复默认参数</button>
+    </div>
+    <div class="note" id="paramNote"></div>
+    <div class="note">
+      <b>为什么有的连续、有的分档？</b>均值/中值滤波的窗口只能是整数像素（3×3、5×5……），因此只能分档；
+      高斯/双边滤波的强度由空间标准差 σₛ 控制，可以连续调节，窗口随 σₛ 自动确定（与 F2N 预测连续 σ、动态定核的做法一致，本演示为限制计算量对双边滤波取 ±2σₛ 窗口）。<br>
+      双边滤波专用 σᵣ：<b>σᵣ 大</b>→灰度差很大的像素也互相平均，接近普通平滑、容易糊边；<b>σᵣ 小</b>→只平均灰度相近的像素，边缘被保留，但去噪能力下降。
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>整图误差与细节保留：两组指标必须一起看</h3>
+    <table class="metrics">
+      <tr><th>指标</th><th>② 含噪图</th><th>③ 去噪图</th><th>含义与论文依据</th></tr>
+      <tr><td>整图 PSNR（dB，越高越好）</td><td id="psnrNoisy">—</td><td id="psnrDenoised">—</td><td>与真值的整图差异（论文表 II）</td></tr>
+      <tr><td>整图均方误差 MSE（越低越好）</td><td id="mseNoisy">—</td><td id="mseDenoised">—</td><td>误差平方的平均</td></tr>
+      <tr><td>最小圆斑对比度（越大越好）</td><td id="spotNoisy">—</td><td id="spotDenoised">—</td><td>最小病灶与背景的灰度差</td></tr>
+      <tr><td>最小圆斑 CNR（越大越好）</td><td id="cnrNoisy">—</td><td id="cnrDenoised">—</td><td>对比度 ÷ 背景噪声（论文图 3）</td></tr>
+      <tr><td>边缘保持率（%，100% 为真值水平）</td><td id="edgeNoisy">—</td><td id="edgeDenoised">—</td><td>梯度能量比，反映细节被削弱的程度（对应论文 DoG 保边思想）</td></tr>
+    </table>
+    <div class="note" id="truthNote"></div>
+  </div>
+
+  <div class="card">
+    <h3>图 1｜固定方法扫强度：误差下降，细节也在流失</h3>
+    <canvas id="curve"></canvas>
+    <div class="note">固定当前噪声与滤波方法扫描平滑强度：高斯/双边为连续 σₛ 采样（0–5，步长 0.5），均值/中值为整数核档位。绿线：PSNR（左轴）；橙线：最小圆斑对比度保留率（右轴）。</div>
+  </div>
+
+  <div class="card">
+    <h3>图 2｜四种方法的"去噪—保细节"权衡对比（本演示核心图）</h3>
+    <canvas id="tradeoff"></canvas>
+    <div class="btns"><button id="calcTradeoff">重新计算此图（约需几秒）</button></div>
+    <div class="note">
+      横轴：PSNR（越靠右去噪越充分）；纵轴：最小圆斑对比度保留率（越靠上细节保留越好）。每条线为同一方法在一系列平滑强度下的轨迹（双边滤波固定当前 σᵣ）。<br>
+      <b>越靠右上方的点越理想。</b>可观察到：均值/高斯滤波要靠牺牲对比度换取 PSNR；双边滤波在同等 PSNR 下往往能保留更多细节——这正是 Filter2Noise 选择保边滤波器作为核心算子的原因。
+    </div>
+  </div>
+
+  <div class="conclusion">
+    核心结论：只看整图 PSNR 会误判去噪质量——平滑拉满时 PSNR 很高，最小病灶却可能被抹掉。
+    去噪方法与强度的选择，本质是在"整图误差"与"细节保留"之间权衡；保边滤波（如双边滤波及其学习型改进 Filter2Noise）能把这条权衡曲线整体向右上方推进。
+  </div>
+
+  <div class="card paper">
+    <h3>与 Filter2Noise 论文及官方代码的对应关系</h3>
+    ① 双边滤波的空间权重与灰度权重对应论文式 (2)(3)(7)(8)，并已与官方仓库 filter2noise.py 中 AGBF 模块的 compute_spatial_kernel / compute_range_kernel 及归一化实现逐项核对一致；本演示使用全局固定参数，论文则由注意力模块逐区域预测参数（AGBF）；<br>
+    ② 整图 PSNR/MSE 对应论文表 II 的全图评价，CNR 对应论文图 3 的临床评价，边缘保持率对应其 DoG 保边正则（式 14）的教学化简；<br>
+    ③ "空间相关噪声"对应论文指出的真实 LDCT 重建噪声特性（其 ELS 技术即为处理此类噪声而设计）；<br>
+    ④ 论文强调可解释与医生交互调参，本网页即为这一思想的可操作演示。本演示不复现、也不评价 F2N 的训练性能。
+  </div>
+</main>
+
+<script>
+"use strict";
+const N = 256, BG = 128;
+const SPOTS = [
+  { x: 60,  y: 60,  r: 3,  d: 55 },
+  { x: 180, y: 55,  r: 5,  d: -50 },
+  { x: 80,  y: 175, r: 7,  d: 45 },
+  { x: 185, y: 170, r: 10, d: -40 },
+  { x: 128, y: 115, r: 14, d: 35 },
+];
+const ZOOM = { x: 60, y: 60, half: 31 };
+
+let seed = 20261215;
+function rand() { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+function gaussRand() {
+  let u = 0, v = 0;
+  while (u === 0) u = rand();
+  while (v === 0) v = rand();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+const clean = new Float64Array(N * N);
+for (let i = 0; i < N * N; i++) clean[i] = BG;
+for (const s of SPOTS) {
+  for (let y = Math.max(0, s.y - s.r); y <= Math.min(N - 1, s.y + s.r); y++)
+    for (let x = Math.max(0, s.x - s.r); x <= Math.min(N - 1, s.x + s.r); x++)
+      if ((x - s.x) ** 2 + (y - s.y) ** 2 <= s.r * s.r) clean[y * N + x] = BG + s.d;
+}
+
+let noiseWhite = new Float64Array(N * N), noiseCorr = new Float64Array(N * N);
+function box3(src) {
+  const out = new Float64Array(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let s = 0, c = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const yy = y + dy, xx = x + dx;
+      if (yy >= 0 && yy < N && xx >= 0 && xx < N) { s += src[yy * N + xx]; c++; }
+    }
+    out[y * N + x] = s / c;
+  }
+  return out;
+}
+function makeNoise() {
+  const raw = new Float64Array(N * N);
+  for (let i = 0; i < N * N; i++) { noiseWhite[i] = gaussRand(); raw[i] = gaussRand(); }
+  const blurred = box3(raw);
+  let mean = 0;
+  for (const v of blurred) mean += v;
+  mean /= N * N;
+  let varr = 0;
+  for (const v of blurred) varr += (v - mean) ** 2;
+  varr /= N * N;
+  const sd = Math.sqrt(varr);
+  for (let i = 0; i < N * N; i++) noiseCorr[i] = (blurred[i] - mean) / sd;
+}
+makeNoise();
+
+const clamp = (v) => Math.max(0, Math.min(255, v));
+const KERNELS = [0, 3, 5, 7, 9, 11];
+const SIGMAS = [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5];
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : "∞");
+const isContinuous = (method) => method === "gauss" || method === "bilateral";
+
+function currentParams() {
+  return {
+    sigma: +$("noise").value,
+    corr: $("noiseType").value === "corr",
+    method: $("method").value,
+    k: KERNELS[+$("kernel").value],
+    rangeSigma: +$("rangeSigma").value,
+    sigmaS: +$("sigmaS").value,
+  };
+}
+function field(corr) { return corr ? noiseCorr : noiseWhite; }
+function addNoise(sigma, corr) {
+  const f = field(corr), out = new Float64Array(N * N);
+  for (let i = 0; i < N * N; i++) out[i] = clean[i] + sigma * f[i];
+  return out;
+}
+
+// 高斯/双边：由连续 σₛ 决定窗口；均值/中值：由整数核 k 决定
+function effectiveKernel(method, k, sigmaS) {
+  if (!isContinuous(method)) return k;
+  if (sigmaS <= 0) return 0;
+  const mult = method === "bilateral" ? 2 : 3;
+  return 2 * Math.ceil(mult * sigmaS) + 1;
+}
+
+function separateKernel(method, k, sigmaS) {
+  if (method === "gauss") {
+    const sigma = sigmaS != null ? sigmaS : k / 3, half = (k - 1) / 2, w = [];
+    let sum = 0;
+    for (let i = -half; i <= half; i++) { const v = Math.exp(-(i * i) / (2 * sigma * sigma)); w.push(v); sum += v; }
+    return w.map((v) => v / sum);
+  }
+  return new Array(k).fill(1 / k);
+}
+
+const bilateralKernelCacheMap = new Map();
+function bilateralKernelCache(k, sigmaS) {
+  // 空间权重只取决于窗口和 σₛ，缓存后每次拖动不必为每个像素重复构造
+  const key = `${k}|${sigmaS.toFixed(3)}`;
+  if (bilateralKernelCacheMap.has(key)) return bilateralKernelCacheMap.get(key);
+  if (bilateralKernelCacheMap.size > 40) bilateralKernelCacheMap.clear();
+  const half = (k - 1) / 2, entries = [];
+  for (let dy = -half; dy <= half; dy++) for (let dx = -half; dx <= half; dx++) {
+    entries.push({ dy, dx, w: Math.exp(-(dx * dx + dy * dy) / (2 * sigmaS * sigmaS)) });
+  }
+  bilateralKernelCacheMap.set(key, entries);
+  return entries;
+}
+
+function smooth(src, method, k, rangeSigma = 30, sigmaS = null) {
+  k = effectiveKernel(method, k, sigmaS);
+  if (k === 0) return src;
+  const half = (k - 1) / 2;
+  if (method === "median") {
+    const out = new Float64Array(N * N), buf = [];
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      buf.length = 0;
+      for (let dy = -half; dy <= half; dy++) for (let dx = -half; dx <= half; dx++) {
+        const yy = Math.min(N - 1, Math.max(0, y + dy)), xx = Math.min(N - 1, Math.max(0, x + dx));
+        buf.push(src[yy * N + xx]);
+      }
+      buf.sort((a, b) => a - b);
+      out[y * N + x] = buf[(buf.length - 1) >> 1];
+    }
+    return out;
+  }
+  if (method === "bilateral") {
+    // 空间高斯权重 × 灰度高斯权重，归一化加权平均（对应论文式 2）
+    const out = new Float64Array(N * N);
+    const entries = bilateralKernelCache(k, sigmaS);
+    const inv2r = 1 / (2 * rangeSigma * rangeSigma);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const center = src[y * N + x];
+      let wSum = 0, acc = 0;
+      for (let e = 0; e < entries.length; e++) {
+        const ent = entries[e];
+        const yy = Math.min(N - 1, Math.max(0, y + ent.dy));
+        const xx = Math.min(N - 1, Math.max(0, x + ent.dx));
+        const v = src[yy * N + xx], diff = v - center;
+        const w = ent.w * Math.exp(-diff * diff * inv2r);
+        wSum += w; acc += w * v;
+      }
+      out[y * N + x] = acc / wSum;
+    }
+    return out;
+  }
+  const w = separateKernel(method, k, sigmaS);
+  const tmp = new Float64Array(N * N), out = new Float64Array(N * N);
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let acc = 0;
+    for (let i = -half; i <= half; i++) {
+      const xx = Math.min(N - 1, Math.max(0, x + i));
+      acc += w[i + half] * src[y * N + xx];
+    }
+    tmp[y * N + x] = acc;
+  }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let acc = 0;
+    for (let i = -half; i <= half; i++) {
+      const yy = Math.min(N - 1, Math.max(0, y + i));
+      acc += w[i + half] * tmp[yy * N + x];
+    }
+    out[y * N + x] = acc;
+  }
+  return out;
+}
+
+function mse(a, b) {
+  let s = 0;
+  for (let i = 0; i < N * N; i++) { const d = a[i] - b[i]; s += d * d; }
+  return s / (N * N);
+}
+const psnr = (m) => (m <= 1e-9 ? Infinity : 10 * Math.log10((255 * 255) / m));
+
+function spotStats(img, s) {
+  let inSum = 0, inCnt = 0, outSum = 0, outSum2 = 0, outCnt = 0;
+  const R = s.r + 6;
+  for (let y = Math.max(0, s.y - R); y <= Math.min(N - 1, s.y + R); y++)
+    for (let x = Math.max(0, s.x - R); x <= Math.min(N - 1, s.x + R); x++) {
+      const d2 = (x - s.x) ** 2 + (y - s.y) ** 2, v = img[y * N + x];
+      if (d2 <= s.r * s.r) { inSum += v; inCnt++; }
+      else if (d2 >= (s.r + 3) ** 2 && d2 <= R * R) { outSum += v; outSum2 += v * v; outCnt++; }
+    }
+  const inMean = inSum / inCnt, outMean = outSum / outCnt;
+  const outVar = Math.max(1e-9, outSum2 / outCnt - outMean * outMean);
+  const contrast = Math.sign(s.d) * (inMean - outMean);
+  return { contrast, cnr: Math.abs(inMean - outMean) / Math.sqrt(outVar) };
+}
+function contrasts(img) {
+  const cs = SPOTS.map((s) => spotStats(img, s).contrast);
+  return { minSpot: cs[0], avg: cs.reduce((a, b) => a + b, 0) / cs.length };
+}
+function gradEnergy(img) {
+  let g = 0;
+  for (let y = 0; y < N - 1; y++) for (let x = 0; x < N - 1; x++) {
+    g += Math.abs(img[y * N + x + 1] - img[y * N + x]) + Math.abs(img[(y + 1) * N + x] - img[y * N + x]);
+  }
+  return g;
+}
+const cleanGrad = gradEnergy(clean);
+const cleanMinSpot = contrasts(clean).minSpot;
+
+function draw(canvasId, img) {
+  const cv = $(canvasId), ctx = cv.getContext("2d");
+  const data = ctx.createImageData(N, N);
+  for (let i = 0; i < N * N; i++) {
+    const g = clamp(Math.round(img[i]));
+    data.data[i * 4] = data.data[i * 4 + 1] = data.data[i * 4 + 2] = g;
+    data.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(data, 0, 0);
+}
+function drawZoom(canvasId, img) {
+  const cv = $(canvasId), ctx = cv.getContext("2d");
+  const S = 64, data = ctx.createImageData(S, S);
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const g = clamp(Math.round(img[(ZOOM.y - ZOOM.half + y) * N + (ZOOM.x - ZOOM.half + x)]));
+    const i = (y * S + x) * 4;
+    data.data[i] = data.data[i + 1] = data.data[i + 2] = g;
+    data.data[i + 3] = 255;
+  }
+  ctx.putImageData(data, 0, 0);
+}
+
+function applySmooth(noisy, p, strength) {
+  // strength：连续方法为 σₛ，离散方法为核大小 k
+  if (isContinuous(p.method)) return smooth(noisy, p.method, 0, p.rangeSigma, strength);
+  return smooth(noisy, p.method, strength, p.rangeSigma, null);
+}
+
+function update() {
+  const p = currentParams();
+  const { sigma, corr, method, k, rangeSigma, sigmaS } = p;
+  $("noiseVal").textContent = sigma;
+  $("sigmaVal").textContent = sigmaS.toFixed(1);
+  $("rangeVal").textContent = rangeSigma;
+  const cont = isContinuous(method);
+  $("kernelCtl").classList.toggle("disabled", cont);
+  $("sigmaCtl").classList.toggle("disabled", !cont);
+  $("rangeCtl").classList.toggle("disabled", method !== "bilateral");
+
+  const effK = effectiveKernel(method, k, sigmaS);
+  $("kernelVal").textContent = k === 0 ? "不去噪" : `${k} × ${k}`;
+  $("paramNote").textContent = cont
+    ? (sigmaS === 0 ? "当前：σₛ = 0，不去噪。" : `当前：σₛ = ${sigmaS.toFixed(1)}，自动窗口 ${effK} × ${effK}。拖动 σₛ 滑块可连续调节。`)
+    : (k === 0 ? "当前：不去噪。" : `当前：整数核 ${k} × ${k}（均值/中值滤波只能取整数窗口）。`);
+
+  const noisy = addNoise(sigma, corr);
+  const denoised = cont ? smooth(noisy, method, 0, rangeSigma, sigmaS) : smooth(noisy, method, k, rangeSigma, null);
+  draw("cvClean", clean); draw("cvNoisy", noisy); draw("cvDenoised", denoised);
+  drawZoom("zoomClean", clean); drawZoom("zoomNoisy", noisy); drawZoom("zoomDenoised", denoised);
+
+  const mN = mse(noisy, clean), mD = mse(denoised, clean);
+  $("psnrNoisy").textContent = fmt(psnr(mN)); $("psnrDenoised").textContent = fmt(psnr(mD));
+  $("mseNoisy").textContent = fmt(mN, 1); $("mseDenoised").textContent = fmt(mD, 1);
+  const cN = contrasts(noisy), cD = contrasts(denoised);
+  $("spotNoisy").textContent = fmt(cN.minSpot, 1); $("spotDenoised").textContent = fmt(cD.minSpot, 1);
+  const sN = spotStats(noisy, SPOTS[0]), sD = spotStats(denoised, SPOTS[0]);
+  $("cnrNoisy").textContent = fmt(sN.cnr, 2); $("cnrDenoised").textContent = fmt(sD.cnr, 2);
+  $("edgeNoisy").textContent = fmt(100 * gradEnergy(noisy) / cleanGrad, 0);
+  $("edgeDenoised").textContent = fmt(100 * gradEnergy(denoised) / cleanGrad, 0);
+  $("truthNote").textContent =
+    `参考：干净原图最小圆斑对比度 ${fmt(cleanMinSpot, 1)}，全部圆斑平均对比度 ${fmt(contrasts(clean).avg, 1)}；` +
+    `去噪后最小圆斑对比度保留率 ${fmt(100 * cD.minSpot / cleanMinSpot, 1)}%。` +
+    `边缘保持率远高于 100%（含噪图）说明噪声引入了大量伪边缘，远低于 100%（去噪图）说明真实边缘被一并削弱。`;
+}
+
+function drawCurve(p) {
+  const cv = $("curve"), dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth || 900, H = cv.clientHeight || 280;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext("2d"); ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+
+  const noisy = addNoise(p.sigma, p.corr);
+  const cont = isContinuous(p.method);
+  const strengths = cont ? SIGMAS : KERNELS;
+  const pts = strengths.map((s) => {
+    const img = applySmooth(noisy, p, s);
+    return { s, psnr: psnr(mse(img, clean)), c: 100 * contrasts(img).minSpot / cleanMinSpot };
+  });
+
+  const padL = 52, padR = 62, padT = 18, padB = 34;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const pMin = Math.min(...pts.map((q) => q.psnr)), pMax = Math.max(...pts.map((q) => q.psnr));
+  const y1 = (v) => padT + ph - ((v - pMin + 1) / (pMax - pMin + 2)) * ph;
+  const y2 = (v) => padT + ph - (Math.max(0, v) / 110) * ph;
+  const x = (i) => padL + (i / (pts.length - 1)) * pw;
+
+  ctx.strokeStyle = "#d8e0e3"; ctx.fillStyle = "#607d8b"; ctx.font = "12px sans-serif";
+  for (let g = 0; g <= 4; g++) {
+    const yy = padT + (g / 4) * ph;
+    ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+  }
+  ctx.fillText("PSNR/dB", 6, padT + 4);
+  ctx.fillStyle = "#e65100"; ctx.fillText("对比度保留率/%", W - padR - 40, padT + 4);
+  pts.forEach((q, i) => {
+    ctx.fillStyle = "#607d8b"; ctx.textAlign = "center";
+    const label = cont ? (q.s === 0 ? "0" : q.s.toFixed(1)) : (q.s === 0 ? "不去噪" : `${q.s}×${q.s}`);
+    ctx.fillText(label, x(i), H - 12);
+  });
+  ctx.textAlign = "left";
+
+  function line(color, getY) {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    pts.forEach((q, i) => { const yy = getY(q); i === 0 ? ctx.moveTo(x(i), yy) : ctx.lineTo(x(i), yy); });
+    ctx.stroke();
+    pts.forEach((q, i) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x(i), getY(q), 3.5, 0, 7); ctx.fill(); });
+  }
+  line("#00796b", (q) => y1(q.psnr));
+  line("#e65100", (q) => y2(q.c));
+  ctx.textAlign = "left"; ctx.lineWidth = 1;
+}
+
+const METHODS = [
+  { id: "mean", name: "均值", color: "#546e7a" },
+  { id: "gauss", name: "高斯", color: "#7b1fa2" },
+  { id: "median", name: "中值", color: "#f9a825" },
+  { id: "bilateral", name: "双边(保边)", color: "#00796b" },
+];
+function drawTradeoff() {
+  const p0 = currentParams();
+  const cv = $("tradeoff"), dpr = window.devicePixelRatio || 1;
+  const W = cv.clientWidth || 900, H = cv.clientHeight || 280;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const ctx = cv.getContext("2d"); ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+
+  const noisy = addNoise(p0.sigma, p0.corr);
+  const series = METHODS.map((m) => {
+    const p = { ...p0, method: m.id };
+    const strengths = isContinuous(m.id) ? SIGMAS : KERNELS;
+    return {
+      ...m,
+      pts: strengths.map((s) => {
+        const img = applySmooth(noisy, p, s);
+        return { s, x: psnr(mse(img, clean)), y: 100 * contrasts(img).minSpot / cleanMinSpot };
+      }),
+    };
+  });
+
+  const all = series.flatMap((s) => s.pts);
+  const xMin = Math.min(...all.map((q) => q.x)) - 1, xMax = Math.max(...all.map((q) => q.x)) + 1;
+  const yMin = Math.min(0, Math.min(...all.map((q) => q.y)) - 5), yMax = 110;
+  const padL = 52, padR = 20, padT = 20, padB = 42;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const X = (v) => padL + ((v - xMin) / (xMax - xMin)) * pw;
+  const Y = (v) => padT + ph - ((v - yMin) / (yMax - yMin)) * ph;
+
+  ctx.font = "12px sans-serif"; ctx.strokeStyle = "#d8e0e3"; ctx.fillStyle = "#607d8b";
+  for (let g = 0; g <= 5; g++) {
+    const yy = padT + (g / 5) * ph, val = yMax - (g / 5) * (yMax - yMin);
+    ctx.beginPath(); ctx.moveTo(padL, yy); ctx.lineTo(padL + pw, yy); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(val.toFixed(0) + "%", padL - 6, yy + 4);
+  }
+  for (let g = 0; g <= 5; g++) {
+    const v = xMin + (g / 5) * (xMax - xMin);
+    ctx.textAlign = "center"; ctx.fillText(v.toFixed(1), X(v), H - 22);
+  }
+  ctx.textAlign = "center";
+  ctx.fillText("PSNR / dB（越右去噪越充分）", padL + pw / 2, H - 5);
+  ctx.save(); ctx.translate(14, padT + ph / 2); ctx.rotate(-Math.PI / 2);
+  ctx.fillText("最小圆斑对比度保留率（越上细节保留越好）", 0, 0); ctx.restore();
+
+  for (const s of series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.beginPath();
+    s.pts.forEach((q, i) => { i === 0 ? ctx.moveTo(X(q.x), Y(q.y)) : ctx.lineTo(X(q.x), Y(q.y)); });
+    ctx.stroke();
+    s.pts.forEach((q) => { ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(X(q.x), Y(q.y), 3.5, 0, 7); ctx.fill(); });
+    const last = s.pts[s.pts.length - 1];
+    ctx.textAlign = "left"; ctx.fillStyle = s.color;
+    ctx.fillText(s.name, Math.min(W - 66, X(last.x) + 8), Y(last.y) - 6);
+  }
+  ctx.textAlign = "left"; ctx.lineWidth = 1;
+}
+
+// 拖动滑块时先只更新文字，主图在停顿 80ms 后重算，曲线在停顿 400ms 后再算，
+// 避免双边滤波在拖动过程中被反复全量计算而卡顿
+let mainTimer = null, curveTimer = null;
+function scheduleUpdate() {
+  const p = currentParams();
+  $("noiseVal").textContent = p.sigma;
+  $("sigmaVal").textContent = p.sigmaS.toFixed(1);
+  $("rangeVal").textContent = p.rangeSigma;
+  clearTimeout(mainTimer); clearTimeout(curveTimer);
+  mainTimer = setTimeout(update, 80);
+  curveTimer = setTimeout(() => drawCurve(currentParams()), 400);
+}
+function refreshAll() {
+  clearTimeout(mainTimer); clearTimeout(curveTimer);
+  update();
+  drawCurve(currentParams());
+}
+
+["noise", "kernel", "method", "rangeSigma", "noiseType", "sigmaS"].forEach((id) => $(id).addEventListener("input", scheduleUpdate));
+$("reseed").addEventListener("click", () => { seed = (Date.now() >>> 0); makeNoise(); refreshAll(); });
+$("reset").addEventListener("click", () => {
+  $("noise").value = 25; $("kernel").value = 1; $("method").value = "mean";
+  $("rangeSigma").value = 30; $("noiseType").value = "white"; $("sigmaS").value = 1; refreshAll();
+});
+$("calcTradeoff").addEventListener("click", () => {
+  const btn = $("calcTradeoff");
+  btn.textContent = "计算中……"; btn.disabled = true;
+  setTimeout(() => { drawTradeoff(); btn.textContent = "重新计算此图（约需几秒）"; btn.disabled = false; }, 30);
+});
+window.addEventListener("resize", () => drawCurve(currentParams()));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refreshAll(); drawTradeoff(); } });
+update();
+drawCurve(currentParams());
+setTimeout(drawTradeoff, 100);
+</script>
+</body>
+</html>
